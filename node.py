@@ -480,7 +480,13 @@ class MineBlockHandler(BaseHandler):
             return self.render_as_json(
                 {"status": False, "message": "Node not in regnet mode."}
             )
-        if not self.config.mp or not self.config.mp.block_factory:
+        if not self.config.mp:
+            return self.render_as_json(
+                {"status": False, "message": "Mining pool not initialized."}
+            )
+        await self.config.LatestBlock.update_latest_block()
+        await self.config.mp.ensure_fresh_factory()
+        if not self.config.mp.block_factory:
             return self.render_as_json(
                 {"status": False, "message": "Mining pool not initialized."}
             )
@@ -492,14 +498,51 @@ class MineBlockHandler(BaseHandler):
             )
         )
 
-        self.config.mp.block_factory.signature = self.config.kel_manager._sign(
-            self.config.mp.block_factory.private_key, self.config.mp.block_factory.hash
-        )
-        await self.config.mp.block_factory.verify()
+        if self.config.mp.block_factory.index >= CHAIN.KEL_MULTI_ROTATION_FORK:
+            pq_priv, pq_pub = self.config.kel_manager.node_pq_keypair()
+            self.config.mp.block_factory.sign_pq_block(pq_priv, pq_pub)
+        else:
+            self.config.mp.block_factory.signature = self.config.kel_manager._sign(
+                self.config.mp.block_factory.private_key,
+                self.config.mp.block_factory.hash,
+            )
+        try:
+            await self.config.mp.block_factory.verify()
+        except Exception as exc:
+            from yadacoin.core.keyeventlog import FatalKeyEventException
+
+            if not isinstance(exc, FatalKeyEventException):
+                raise
+            self.config.app_log.warning(
+                "mine-block KEL conflict; rebuilding template: %s", exc
+            )
+            self.config.mp.block_factory = None
+            try:
+                await self.config.mp.ensure_fresh_factory()
+            except Exception:
+                pass
+            return self.render_as_json(
+                {"status": False, "message": "Mining pool not initialized."}
+            )
         await self.config.mongo.async_db.blocks.insert_one(
             self.config.mp.block_factory.to_dict()
         )
-        await self.config.mp.refresh()
+        mined_ids = [
+            txn.transaction_signature
+            for txn in self.config.mp.block_factory.transactions
+            if not txn.coinbase
+        ]
+        if mined_ids:
+            await self.config.mongo.async_db.miner_transactions.delete_many(
+                {"id": {"$in": mined_ids}}
+            )
+        if self.config.mp.block_factory.index >= CHAIN.TOKEN_OPERATIONS_FORK:
+            await self.config.consensus.token_state.apply_block(
+                self.config.mp.block_factory
+            )
+        await self.config.LatestBlock.update_latest_block()
+        await self.config.mp.ensure_fresh_factory()
+        await self.config.nodeShared.send_block_to_peers(self.config.mp.block_factory)
         return self.render_as_json(
             {"status": True, "block": self.config.mp.block_factory.to_dict()}
         )
