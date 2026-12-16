@@ -295,81 +295,101 @@ class NodeAnnounceHandler(BaseHandler):
                             "message": f"Failed to advance PQ KEL: {str(e)}",
                         }
                     )
-                pq_priv, pq_pub, pq_addr = v8_built["pq_keys"][1]
-                signer_public_key = pq_pub.hex()
-                signer_address = pq_addr
-            else:
-                pq_priv = None
-                signer_public_key = peer.identity.public_key
-                signer_address = None
-
-            txn = Transaction(
-                txn_time=int(datetime.now(timezone.utc).timestamp()),
-                public_key=signer_public_key,
-                public_key_hash=signer_address or "",
-                relationship={"node": node_announcement},
-                relationship_hash=relationship_hash,
-                outputs=[
+                pq_priv, pq_pub, _pq_addr = v8_built["pq_keys"][0]
+                txn = v8_built["successor"]
+                txn.txn_time = int(datetime.now(timezone.utc).timestamp())
+                txn.relationship = {"node": node_announcement}
+                txn.relationship_hash = relationship_hash
+                txn.outputs = [
                     Output(
                         to=node_announcement["collateral_address"],
                         value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
                     )
-                ],
-                inputs=[],
-                fee=0.0,
-                version=8 if is_v8 else 7,
-                pq_public_key=signer_public_key if is_v8 else "",
-                prev_public_key_hash=(
-                    v8_built["successor"].public_key_hash if is_v8 else ""
-                ),
-                inception_public_key_hash=(
-                    v8_built["successor"].inception_public_key_hash if is_v8 else ""
-                ),
-            )
-
-            # Gather inputs from wallet and return change to sender automatically
-            try:
-                await txn.do_money()
-            except Exception as e:
-                self.app_log.error(f"Error gathering inputs: {e}")
-                self.set_status(400)
-                return self.render_as_json(
-                    {"status": "error", "message": f"Insufficient funds: {str(e)}"}
-                )
-
-            # Sign the transaction using the node's private key
-            try:
-                txn.hash = await txn.generate_hash()
-                if is_v8:
+                ]
+                try:
+                    await txn.do_money()
+                except Exception as e:
+                    self.app_log.error(f"Error gathering inputs: {e}")
+                    self.set_status(400)
+                    return self.render_as_json(
+                        {
+                            "status": "error",
+                            "message": f"Insufficient funds: {str(e)}",
+                        }
+                    )
+                try:
                     from yadacoin.core import pqcrypto as _pqc
 
+                    txn.hash = await txn.generate_hash()
                     txn.transaction_signature = _pqc.mldsa_sign(
                         txn.hash.encode("utf-8"), pq_priv
                     )
-                else:
+                    next_priv = v8_built["pq_keys"][1][0]
+                    txn.rotations[1].signature = _pqc.mldsa_sign(
+                        txn.hash.encode("utf-8"), next_priv
+                    )
+                except Exception as e:
+                    self.app_log.error(f"Error signing transaction: {e}")
+                    self.set_status(500)
+                    return self.render_as_json(
+                        {
+                            "status": "error",
+                            "message": f"Failed to sign announcement: {str(e)}",
+                        }
+                    )
+                package = [
+                    v8_built["transition"],
+                    v8_built["confirming"],
+                    txn,
+                ]
+            else:
+                txn = Transaction(
+                    txn_time=int(datetime.now(timezone.utc).timestamp()),
+                    public_key=peer.identity.public_key,
+                    relationship={"node": node_announcement},
+                    relationship_hash=relationship_hash,
+                    outputs=[
+                        Output(
+                            to=node_announcement["collateral_address"],
+                            value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
+                        )
+                    ],
+                    inputs=[],
+                    fee=0.0,
+                    version=7,
+                )
+
+                # Gather inputs from wallet and return change to sender automatically
+                try:
+                    await txn.do_money()
+                except Exception as e:
+                    self.app_log.error(f"Error gathering inputs: {e}")
+                    self.set_status(400)
+                    return self.render_as_json(
+                        {
+                            "status": "error",
+                            "message": f"Insufficient funds: {str(e)}",
+                        }
+                    )
+
+                # Sign the transaction using the node's private key
+                try:
+                    txn.hash = await txn.generate_hash()
                     (
                         _pub,
                         txn.transaction_signature,
                     ) = await self.config.kel_manager.generate_signature(txn.hash)
                     txn.public_key = _pub
-            except Exception as e:
-                self.app_log.error(f"Error signing transaction: {e}")
-                self.set_status(500)
-                return self.render_as_json(
-                    {
-                        "status": "error",
-                        "message": f"Failed to sign announcement: {str(e)}",
-                    }
-                )
-
-            package = [txn]
-            if v8_built is not None:
-                package = [
-                    v8_built["transition"],
-                    v8_built["confirming"],
-                    v8_built["successor"],
-                    txn,
-                ]
+                except Exception as e:
+                    self.app_log.error(f"Error signing transaction: {e}")
+                    self.set_status(500)
+                    return self.render_as_json(
+                        {
+                            "status": "error",
+                            "message": f"Failed to sign announcement: {str(e)}",
+                        }
+                    )
+                package = [txn]
 
             # Verify the transaction before inserting into the mempool
             from yadacoin.core.keyeventlog import (
