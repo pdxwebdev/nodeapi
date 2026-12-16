@@ -285,43 +285,57 @@ class NodeAnnounceHandler(BaseHandler):
             is_v8 = current_height >= CHAIN.KEL_MULTI_ROTATION_FORK
             v8_batch = None
             if is_v8:
+                from yadacoin.core import pqcrypto as _pqc
                 from yadacoin.core.pqkeychain import pq_kel_key
                 from yadacoin.core.pqv8 import build_pq_multi_rotation_txn
                 from yadacoin.core.transactionutils import TU
 
                 kel_manager = self.config.kel_manager
                 latest, _tip_key, _tip_pub = await TU._resolve_kel_spend_tip(
-                    self.config, kel_manager
+                    self.config, kel_manager, onchain_only=True
                 )
                 if latest is None or getattr(latest, "version", None) != 8:
-                    built = await kel_manager.advance_auth_ratchet_v8()
-                    pq_priv, _pq_pub, _pq_addr = built["pq_keys"][0]
+                    from bitcoin.wallet import P2PKHBitcoinAddress
+                    from coincurve import PrivateKey as _CcPrivateKey
+
+                    from yadacoin.core.keyrotation import derive_secure_path
+
+                    next_key = derive_secure_path(
+                        _tip_key["private_key"],
+                        _tip_key["chain_code"],
+                        kel_manager._second_factor,
+                    )
+                    two_key = derive_secure_path(
+                        next_key["private_key"],
+                        next_key["chain_code"],
+                        kel_manager._second_factor,
+                    )
+                    next_pub = _CcPrivateKey(next_key["private_key"]).public_key.format(
+                        compressed=True
+                    )
+                    two_pub = _CcPrivateKey(two_key["private_key"]).public_key.format(
+                        compressed=True
+                    )
+                    built = await kel_manager.build_v8_kel_rotation(
+                        secp_private_hex=next_key["private_key"].hex(),
+                        secp_public_hex=next_pub.hex(),
+                        secp_address=str(P2PKHBitcoinAddress.from_pubkey(next_pub)),
+                        next_secp_private_hex=two_key["private_key"].hex(),
+                        next_secp_public_hex=two_pub.hex(),
+                        next_secp_address=str(P2PKHBitcoinAddress.from_pubkey(two_pub)),
+                        prev_public_key_hash=latest.public_key_hash,
+                        inception_public_key_hash=(
+                            getattr(latest, "inception_public_key_hash", "")
+                            or latest.public_key_hash
+                        ),
+                        rotation_index=int(latest.counter or 0) + 1,
+                    )
                     txn = built["successor"]
-                    txn.txn_time = int(datetime.now(timezone.utc).timestamp())
                     txn.relationship = node_announcement_str
                     txn.relationship_hash = relationship_hash
-                    txn.outputs = [
-                        Output(
-                            to=node_announcement["collateral_address"],
-                            value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
-                        )
-                    ]
-                    try:
-                        await txn.do_money()
-                    except Exception as e:
-                        self.app_log.error(f"Error gathering inputs: {e}")
-                        self.set_status(400)
-                        return self.render_as_json(
-                            {
-                                "status": "error",
-                                "message": f"Insufficient funds: {str(e)}",
-                            }
-                        )
-                    from yadacoin.core import pqcrypto as _pqc
-
                     txn.hash = await txn.generate_hash()
                     txn.transaction_signature = _pqc.mldsa_sign(
-                        txn.hash.encode("utf-8"), pq_priv
+                        txn.hash.encode("utf-8"), built["pq_keys"][0][0]
                     )
                     txn.rotations[1].signature = _pqc.mldsa_sign(
                         txn.hash.encode("utf-8"), built["pq_keys"][1][0]
@@ -332,75 +346,27 @@ class NodeAnnounceHandler(BaseHandler):
                         txn,
                     ]
                     v8_batch = package
-                    latest = None
-                if latest is None:
-                    pass
                 else:
-                    tip_counter = getattr(latest, "counter", None)
-                    seed = getattr(kel_manager, "_pq_seed", None)
-                    second_factor = getattr(kel_manager, "_second_factor", None)
-                    tip_pre = getattr(latest, "prerotated_key_hash", "") or ""
-                    if (
-                        tip_counter is None
-                        or not seed
-                        or not second_factor
-                        or not tip_pre
+                    tip_counter = int(latest.counter)
+                    seed = kel_manager._pq_seed
+                    second_factor = kel_manager._second_factor
+                    start_index = tip_counter - 1
+                    if pq_kel_key(seed, second_factor, start_index)[2] != (
+                        latest.prerotated_key_hash
                     ):
                         self.set_status(500)
                         return self.render_as_json(
                             {
                                 "status": "error",
-                                "message": "PQ KEL tip is missing rotation material.",
-                            }
-                        )
-                    start_index = int(tip_counter) - 1
-                    if pq_kel_key(seed, second_factor, start_index)[2] != tip_pre:
-                        self.set_status(500)
-                        return self.render_as_json(
-                            {
-                                "status": "error",
-                                "message": "PQ KEL tip does not match the local seed.",
-                            }
-                        )
-                    signer = pq_kel_key(seed, second_factor, start_index)
-                    collateral_output = Output(
-                        to=node_announcement["collateral_address"],
-                        value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
-                    )
-                    preview = Transaction(
-                        txn_time=int(datetime.now(timezone.utc).timestamp()),
-                        version=8,
-                        public_key=signer[1].hex(),
-                        public_key_hash=signer[2],
-                        pq_public_key=signer[1].hex(),
-                        relationship=node_announcement_str,
-                        relationship_hash=relationship_hash,
-                        inputs=[],
-                        outputs=[collateral_output],
-                        fee=0.0,
-                    )
-                    try:
-                        await preview.do_money()
-                    except Exception as e:
-                        self.app_log.error(f"Error gathering inputs: {e}")
-                        self.set_status(400)
-                        return self.render_as_json(
-                            {
-                                "status": "error",
-                                "message": f"Insufficient funds: {str(e)}",
+                                "message": "PQ KEL tip does not match local seed.",
                             }
                         )
                     txn = await build_pq_multi_rotation_txn(
                         tip=latest,
                         seed_material=seed,
                         second_factor=second_factor,
-                        outputs=[
-                            {
-                                "to": collateral_output.to,
-                                "value": collateral_output.value,
-                            }
-                        ],
-                        inputs=preview.inputs,
+                        outputs=[],
+                        inputs=[],
                         rotations=2,
                         relationship=node_announcement_str,
                         txn_time=int(datetime.now(timezone.utc).timestamp()),
