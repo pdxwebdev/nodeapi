@@ -16,6 +16,7 @@ Handlers for announcing nodes to the blockchain
 """
 
 import hashlib
+import hmac
 import json
 import os
 from datetime import datetime, timezone
@@ -546,7 +547,58 @@ class NodeAnnounceTestHandler(BaseHandler):
             return self.render_as_json({"status": "error", "message": str(e)})
 
 
+class NodeAnnounceUnlockedHandler(BaseHandler):
+    async def get(self):
+        self.render_as_json({"unlocked": await self.wallet_is_unlocked()})
+
+
+class NodeAnnounceUnlockHandler(BaseHandler):
+    """Issue the operator cookie/JWT used by /node-announce.
+
+    The page has always posted here, but the handler was missing.  Accept the
+    node's configured private key or WIF only, then issue the standard operator
+    session cookie and return a truthy token for the page's localStorage.
+    """
+
+    async def post(self):
+        try:
+            body = json.loads(self.request.body or "{}")
+        except ValueError:
+            self.set_status(400)
+            return self.render_as_json(
+                {"status": "error", "message": "invalid json body"}
+            )
+        supplied = str(body.get("key_or_wif") or "").strip()
+        candidates = []
+        for attr in ("private_key", "wif"):
+            value = getattr(self.config, attr, None)
+            if isinstance(value, bytes):
+                value = value.hex()
+            if value:
+                candidates.append(str(value).strip())
+        if not supplied or not candidates:
+            self.set_status(401)
+            return self.render_as_json(
+                {"status": "error", "message": "Authentication failed."}
+            )
+        if not any(hmac.compare_digest(supplied, item) for item in candidates):
+            self.set_status(401)
+            return self.render_as_json(
+                {"status": "error", "message": "Authentication failed."}
+            )
+        token = await self.issue_operator_session()
+        self.render_as_json(
+            {
+                "status": "success",
+                "token": token or "cookie",
+                "expires": 23040,
+            }
+        )
+
+
 NODE_ANNOUNCE_HANDLERS = [
     (r"/node-announce", NodeAnnounceHandler),
     (r"/node-announce/test", NodeAnnounceTestHandler),
+    (r"/unlocked", NodeAnnounceUnlockedHandler),
+    (r"/unlock", NodeAnnounceUnlockHandler),
 ]
