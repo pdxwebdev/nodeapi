@@ -99,7 +99,13 @@ class GetBlockHandler(BaseHandler):
 class GetBlockHeightHandler(BaseHandler):
     async def get(self):
         block = self.config.LatestBlock.block
-        self.render_as_json({"height": block.index, "hash": block.hash})
+        self.render_as_json(
+            {
+                "height": block.index,
+                "hash": block.hash,
+                "v8_activation_height": CHAIN.KEL_MULTI_ROTATION_FORK,
+            }
+        )
 
 
 class GetPeersHandler(BaseHandler):
