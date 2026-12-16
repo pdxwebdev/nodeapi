@@ -283,71 +283,135 @@ class NodeAnnounceHandler(BaseHandler):
                 hashlib.sha256(node_announcement_str.encode()).digest().hex()
             )
             is_v8 = current_height >= CHAIN.KEL_MULTI_ROTATION_FORK
-            v8_built = None
+            v8_batch = None
             if is_v8:
-                try:
-                    v8_built = await self.config.kel_manager.advance_auth_ratchet_v8()
-                except Exception as e:
-                    self.app_log.error(f"Error advancing PQ KEL: {e}")
-                    self.set_status(500)
-                    return self.render_as_json(
-                        {
-                            "status": "error",
-                            "message": f"Failed to advance PQ KEL: {str(e)}",
-                        }
-                    )
-                pq_priv, pq_pub, _pq_addr = v8_built["pq_keys"][0]
-                txn = v8_built["successor"]
-                txn.txn_time = int(datetime.now(timezone.utc).timestamp())
-                txn.relationship = {"node": node_announcement}
-                txn.relationship_hash = relationship_hash
-                txn.outputs = [
-                    Output(
-                        to=node_announcement["collateral_address"],
-                        value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
-                    )
-                ]
-                try:
-                    await txn.do_money()
-                except Exception as e:
-                    self.app_log.error(f"Error gathering inputs: {e}")
-                    self.set_status(400)
-                    return self.render_as_json(
-                        {
-                            "status": "error",
-                            "message": f"Insufficient funds: {str(e)}",
-                        }
-                    )
-                try:
+                from yadacoin.core.pqkeychain import pq_kel_key
+                from yadacoin.core.pqv8 import build_pq_multi_rotation_txn
+                from yadacoin.core.transactionutils import TU
+
+                kel_manager = self.config.kel_manager
+                latest, _tip_key, _tip_pub = await TU._resolve_kel_spend_tip(
+                    self.config, kel_manager
+                )
+                if latest is None or getattr(latest, "version", None) != 8:
+                    built = await kel_manager.advance_auth_ratchet_v8()
+                    pq_priv, _pq_pub, _pq_addr = built["pq_keys"][0]
+                    txn = built["successor"]
+                    txn.txn_time = int(datetime.now(timezone.utc).timestamp())
+                    txn.relationship = node_announcement_str
+                    txn.relationship_hash = relationship_hash
+                    txn.outputs = [
+                        Output(
+                            to=node_announcement["collateral_address"],
+                            value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
+                        )
+                    ]
+                    try:
+                        await txn.do_money()
+                    except Exception as e:
+                        self.app_log.error(f"Error gathering inputs: {e}")
+                        self.set_status(400)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": f"Insufficient funds: {str(e)}",
+                            }
+                        )
                     from yadacoin.core import pqcrypto as _pqc
 
                     txn.hash = await txn.generate_hash()
                     txn.transaction_signature = _pqc.mldsa_sign(
                         txn.hash.encode("utf-8"), pq_priv
                     )
-                    next_priv = v8_built["pq_keys"][1][0]
                     txn.rotations[1].signature = _pqc.mldsa_sign(
-                        txn.hash.encode("utf-8"), next_priv
+                        txn.hash.encode("utf-8"), built["pq_keys"][1][0]
                     )
-                except Exception as e:
-                    self.app_log.error(f"Error signing transaction: {e}")
-                    self.set_status(500)
-                    return self.render_as_json(
-                        {
-                            "status": "error",
-                            "message": f"Failed to sign announcement: {str(e)}",
-                        }
+                    package = [
+                        built["transition"],
+                        built["confirming"],
+                        txn,
+                    ]
+                    v8_batch = package
+                    latest = None
+                if latest is None:
+                    pass
+                else:
+                    tip_counter = getattr(latest, "counter", None)
+                    seed = getattr(kel_manager, "_pq_seed", None)
+                    second_factor = getattr(kel_manager, "_second_factor", None)
+                    tip_pre = getattr(latest, "prerotated_key_hash", "") or ""
+                    if (
+                        tip_counter is None
+                        or not seed
+                        or not second_factor
+                        or not tip_pre
+                    ):
+                        self.set_status(500)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": "PQ KEL tip is missing rotation material.",
+                            }
+                        )
+                    start_index = int(tip_counter) - 1
+                    if pq_kel_key(seed, second_factor, start_index)[2] != tip_pre:
+                        self.set_status(500)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": "PQ KEL tip does not match the local seed.",
+                            }
+                        )
+                    signer = pq_kel_key(seed, second_factor, start_index)
+                    collateral_output = Output(
+                        to=node_announcement["collateral_address"],
+                        value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
                     )
-                package = [
-                    v8_built["transition"],
-                    v8_built["confirming"],
-                    txn,
-                ]
+                    preview = Transaction(
+                        txn_time=int(datetime.now(timezone.utc).timestamp()),
+                        version=8,
+                        public_key=signer[1].hex(),
+                        public_key_hash=signer[2],
+                        pq_public_key=signer[1].hex(),
+                        relationship=node_announcement_str,
+                        relationship_hash=relationship_hash,
+                        inputs=[],
+                        outputs=[collateral_output],
+                        fee=0.0,
+                    )
+                    try:
+                        await preview.do_money()
+                    except Exception as e:
+                        self.app_log.error(f"Error gathering inputs: {e}")
+                        self.set_status(400)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": f"Insufficient funds: {str(e)}",
+                            }
+                        )
+                    txn = await build_pq_multi_rotation_txn(
+                        tip=latest,
+                        seed_material=seed,
+                        second_factor=second_factor,
+                        outputs=[
+                            {
+                                "to": collateral_output.to,
+                                "value": collateral_output.value,
+                            }
+                        ],
+                        inputs=preview.inputs,
+                        rotations=2,
+                        relationship=node_announcement_str,
+                        txn_time=int(datetime.now(timezone.utc).timestamp()),
+                        start_index=start_index,
+                    )
+                    package = [txn]
             else:
                 txn = Transaction(
                     txn_time=int(datetime.now(timezone.utc).timestamp()),
                     public_key=peer.identity.public_key,
-                    relationship={"node": node_announcement},
+                    relationship=node_announcement_str,
                     relationship_hash=relationship_hash,
                     outputs=[
                         Output(
@@ -407,6 +471,7 @@ class NodeAnnounceHandler(BaseHandler):
                     check_kel=current_height >= CHAIN.CHECK_KEL_FORK,
                     check_dynamic_nodes=current_height >= CHAIN.DYNAMIC_NODES_FORK,
                     mempool=True,
+                    batch_txns=v8_batch,
                 )
             except InvalidTransactionException as e:
                 self.app_log.error(f"Transaction verification failed: {e}")
