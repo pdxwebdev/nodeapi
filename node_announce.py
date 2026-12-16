@@ -281,9 +281,32 @@ class NodeAnnounceHandler(BaseHandler):
             relationship_hash = (
                 hashlib.sha256(node_announcement_str.encode()).digest().hex()
             )
+            is_v8 = current_height >= CHAIN.KEL_MULTI_ROTATION_FORK
+            v8_built = None
+            if is_v8:
+                try:
+                    v8_built = await self.config.kel_manager.advance_auth_ratchet_v8()
+                except Exception as e:
+                    self.app_log.error(f"Error advancing PQ KEL: {e}")
+                    self.set_status(500)
+                    return self.render_as_json(
+                        {
+                            "status": "error",
+                            "message": f"Failed to advance PQ KEL: {str(e)}",
+                        }
+                    )
+                pq_priv, pq_pub, pq_addr = v8_built["pq_keys"][0]
+                signer_public_key = pq_pub.hex()
+                signer_address = pq_addr
+            else:
+                pq_priv = None
+                signer_public_key = peer.identity.public_key
+                signer_address = None
+
             txn = Transaction(
                 txn_time=int(datetime.now(timezone.utc).timestamp()),
-                public_key=peer.identity.public_key,
+                public_key=signer_public_key,
+                public_key_hash=signer_address or "",
                 relationship={"node": node_announcement},
                 relationship_hash=relationship_hash,
                 outputs=[
@@ -294,7 +317,14 @@ class NodeAnnounceHandler(BaseHandler):
                 ],
                 inputs=[],
                 fee=0.0,
-                version=7,
+                version=8 if is_v8 else 7,
+                pq_public_key=signer_public_key if is_v8 else "",
+                prev_public_key_hash=(
+                    v8_built["successor"].public_key_hash if is_v8 else ""
+                ),
+                inception_public_key_hash=(
+                    v8_built["successor"].inception_public_key_hash if is_v8 else ""
+                ),
             )
 
             # Gather inputs from wallet and return change to sender automatically
@@ -310,11 +340,18 @@ class NodeAnnounceHandler(BaseHandler):
             # Sign the transaction using the node's private key
             try:
                 txn.hash = await txn.generate_hash()
-                (
-                    _pub,
-                    txn.transaction_signature,
-                ) = await self.config.kel_manager.generate_signature(txn.hash)
-                txn.public_key = _pub
+                if is_v8:
+                    from yadacoin.core import pqcrypto as _pqc
+
+                    txn.transaction_signature = _pqc.mldsa_sign(
+                        txn.hash.encode("utf-8"), pq_priv
+                    )
+                else:
+                    (
+                        _pub,
+                        txn.transaction_signature,
+                    ) = await self.config.kel_manager.generate_signature(txn.hash)
+                    txn.public_key = _pub
             except Exception as e:
                 self.app_log.error(f"Error signing transaction: {e}")
                 self.set_status(500)
@@ -324,6 +361,15 @@ class NodeAnnounceHandler(BaseHandler):
                         "message": f"Failed to sign announcement: {str(e)}",
                     }
                 )
+
+            package = [txn]
+            if v8_built is not None:
+                package = [
+                    v8_built["transition"],
+                    v8_built["confirming"],
+                    v8_built["successor"],
+                    txn,
+                ]
 
             # Verify the transaction before inserting into the mempool
             from yadacoin.core.keyeventlog import (
@@ -378,9 +424,12 @@ class NodeAnnounceHandler(BaseHandler):
             # Insert into local miner_transactions collection for broadcasting
             # (The node will pick it up and broadcast to peers)
             try:
-                await self.config.mongo.async_db.miner_transactions.replace_one(
-                    {"id": txn.transaction_signature}, txn.to_dict(), upsert=True
-                )
+                for item in package:
+                    await self.config.mongo.async_db.miner_transactions.replace_one(
+                        {"id": item.transaction_signature},
+                        item.to_dict(),
+                        upsert=True,
+                    )
             except Exception as e:
                 self.app_log.error(f"Error inserting transaction: {e}")
                 self.set_status(500)
@@ -394,9 +443,14 @@ class NodeAnnounceHandler(BaseHandler):
             # Broadcast to peers
             if "node" in self.config.modes:
                 try:
+                    payload = (
+                        {"transactions": [item.to_dict() for item in package]}
+                        if len(package) > 1
+                        else {"transaction": txn.to_dict()}
+                    )
                     async for peer_stream in self.config.peer.get_sync_peers():
                         await self.config.nodeShared.write_params(
-                            peer_stream, "newtxn", {"transaction": txn.to_dict()}
+                            peer_stream, "newtxn", payload
                         )
                         if peer_stream.peer.protocol_version > 1:
                             self.config.nodeClient.retry_messages[
