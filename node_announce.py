@@ -295,7 +295,7 @@ class NodeAnnounceHandler(BaseHandler):
                             "message": f"Failed to advance PQ KEL: {str(e)}",
                         }
                     )
-                pq_priv, pq_pub, pq_addr = v8_built["pq_keys"][0]
+                pq_priv, pq_pub, pq_addr = v8_built["pq_keys"][1]
                 signer_public_key = pq_pub.hex()
                 signer_address = pq_addr
             else:
