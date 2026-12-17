@@ -478,14 +478,7 @@ class NodeAnnounceHandler(BaseHandler):
                                 collateral,
                             )
                             txn.inputs = inputs
-                            change = input_total - collateral
-                            if change > 1e-12:
-                                txn.outputs.append(
-                                    Output(
-                                        to=txn.prerotated_key_hash,
-                                        value=change,
-                                    )
-                                )
+                            _append_announcement_change(txn, collateral, input_total)
                         if not txn.inputs and collateral > 0:
                             await txn.do_money()
                     except Exception as e:
@@ -783,6 +776,14 @@ class NodeAnnounceTestHandler(BaseHandler):
             self.app_log.error(f"Error in NodeAnnounceTestHandler.get: {e}")
             self.set_status(500)
             return self.render_as_json({"status": "error", "message": str(e)})
+
+
+def _append_announcement_change(txn, collateral, input_total):
+    """Return leftover funding to the successor tip as a change output."""
+    change = float(input_total) - float(collateral)
+    if change > 1e-12:
+        txn.outputs.append(Output(to=txn.prerotated_key_hash, value=change))
+    return txn
 
 
 class NodeAnnounceUnlockedHandler(BaseHandler):

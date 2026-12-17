@@ -505,7 +505,18 @@ class MineBlockHandler(BaseHandler):
         )
 
         if self.config.mp.block_factory.index >= CHAIN.KEL_MULTI_ROTATION_FORK:
-            pq_priv, pq_pub = self.config.kel_manager.node_pq_keypair()
+            pair = self.config.kel_manager.node_pq_keypair()
+            if not pair:
+                return self.render_as_json(
+                    {
+                        "status": False,
+                        "message": (
+                            "v8 block signing requires an ML-DSA node key; "
+                            "upgrade the node before the activation fork"
+                        ),
+                    }
+                )
+            pq_priv, pq_pub = pair
             self.config.mp.block_factory.sign_pq_block(pq_priv, pq_pub)
         else:
             self.config.mp.block_factory.signature = self.config.kel_manager._sign(

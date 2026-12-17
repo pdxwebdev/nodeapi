@@ -51,3 +51,26 @@ def test_resolve_legacy_v8_pq_tip_uses_prerotated_signer():
     assert tip is latest
     assert start_index == 3
     assert signer[2] == keys[3][2]
+
+
+def test_append_announcement_change_returns_leftover_to_tip():
+    from types import SimpleNamespace
+
+    from node_announce import _append_announcement_change
+    from yadacoin.core.transaction import Output
+
+    txn = SimpleNamespace(
+        outputs=[Output(to="yada1recipient", value=12.5)],
+        prerotated_key_hash="yada1next",
+    )
+    _append_announcement_change(txn, 12.5, 25.0)
+    assert len(txn.outputs) == 2
+    assert txn.outputs[1].to == "yada1next"
+    assert txn.outputs[1].value == 12.5
+
+    exact = SimpleNamespace(
+        outputs=[Output(to="yada1recipient", value=12.5)],
+        prerotated_key_hash="yada1next",
+    )
+    _append_announcement_change(exact, 12.5, 12.5)
+    assert len(exact.outputs) == 1
