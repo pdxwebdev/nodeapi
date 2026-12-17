@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from yadacoin.core.chain import CHAIN
 from yadacoin.core.nodeannouncement import NodeAnnouncement
 from yadacoin.core.transaction import (
+    Input,
     InvalidTransactionException,
     InvalidTransactionSignatureException,
     MissingInputTransactionException,
@@ -33,6 +34,136 @@ from yadacoin.core.transaction import (
 from yadacoin.decorators.jwtauth import jwtauthwallet
 from yadacoin.enums.peertypes import PEER_TYPES
 from yadacoin.http.base import BaseHandler
+
+
+def _resolve_v8_pq_tip(latest, seed, second_factor):
+    """Resolve a version 8 KEL tip to its build tip, index, and signer.
+
+    A fused tip's scalar fields mirror rotation 0, while the live tip is the
+    confirming half (the last rotation).  The next signer starts at
+    ``latest.counter`` for fused tips (matching ``twice_prerotated_key_hash``)
+    and at ``latest.counter - 1`` for legacy-shaped v8 tips (matching
+    ``prerotated_key_hash``).
+    """
+    from yadacoin.core.pqkeychain import pq_kel_key
+
+    tip_counter = getattr(latest, "counter", None)
+    if tip_counter is None or not seed or second_factor is None:
+        raise ValueError("PQ KEL tip is missing rotation material.")
+    is_fused = bool(getattr(latest, "rotations", None))
+    if is_fused:
+        halves = latest.expand_multi_rotation_events()
+        if not halves:
+            raise ValueError("Cannot expand fused PQ KEL tip.")
+        tip = halves[-1]
+        start_index = int(tip_counter)
+        expected_signer = tip.prerotated_key_hash
+    else:
+        tip = latest
+        start_index = int(tip_counter) - 1
+        expected_signer = latest.prerotated_key_hash
+    if start_index < 0 or not expected_signer:
+        raise ValueError("PQ KEL tip is missing rotation material.")
+    signer = pq_kel_key(seed, second_factor, start_index)
+    if signer[2] != expected_signer:
+        raise ValueError("PQ KEL tip does not match local seed.")
+    return tip, start_index, signer
+
+
+async def _v8_funding_addresses(tip, latest, signer_address):
+    """Return confirmed KEL addresses (plus the next signer) for funding."""
+    addresses = {signer_address}
+    for obj in (tip, latest):
+        if obj is None:
+            continue
+        for field in (
+            "public_key_hash",
+            "prerotated_key_hash",
+            "prev_public_key_hash",
+        ):
+            value = getattr(obj, field, None)
+            if value:
+                addresses.add(value)
+    try:
+        from yadacoin.core.keyeventlog import KeyEventLog
+
+        addresses.update(
+            await KeyEventLog.get_kel_addresses(
+                address=signer_address, onchain_only=True
+            )
+        )
+    except Exception:
+        pass
+    return {address for address in addresses if address}
+
+
+async def _parent_txn_spent(blocks, mempool, txn_id):
+    for collection, query in (
+        (blocks, {"transactions.inputs.id": txn_id}),
+        (mempool, {"inputs.id": txn_id}),
+    ):
+        if collection is None:
+            continue
+        find_one = getattr(collection, "find_one", None)
+        if find_one is None:
+            continue
+        try:
+            found = await find_one(query)
+        except Exception:
+            continue
+        if isinstance(found, dict) and found:
+            return True
+    return False
+
+
+async def _select_direct_funded_inputs(blocks, mempool, addresses, amount_needed):
+    """Select unspent block-store outputs paying ``addresses``.
+
+    Each Input carries a parent Transaction restricted to the owned outputs so
+    build_pq_multi_rotation_txn computes change from the value this KEL can
+    actually spend.
+    """
+    if amount_needed <= 0 or not addresses:
+        return [], 0.0
+    address_set = {address for address in addresses if address}
+    if not address_set:
+        return [], 0.0
+    inputs = []
+    seen_ids = set()
+    total = 0.0
+    cursor = blocks.find(
+        {"transactions.outputs.to": {"$in": sorted(address_set)}},
+        {"transactions": 1},
+        sort=[("index", -1)],
+    )
+    async for doc in cursor:
+        for raw in doc.get("transactions") or []:
+            if not isinstance(raw, dict):
+                continue
+            txn_id = raw.get("id")
+            if not txn_id or txn_id in seen_ids:
+                continue
+            owned = [
+                out
+                for out in raw.get("outputs") or []
+                if isinstance(out, dict) and out.get("to") in address_set
+            ]
+            value = sum(float(out.get("value") or 0) for out in owned)
+            if value <= 0:
+                continue
+            if await _parent_txn_spent(blocks, mempool, txn_id):
+                continue
+            parent = Transaction.from_dict(raw)
+            parent.outputs = [
+                Output(to=out.get("to"), value=float(out.get("value") or 0))
+                for out in owned
+            ]
+            seen_ids.add(txn_id)
+            inputs.append(Input(signature=txn_id, input_txn=parent))
+            total += value
+            if total >= amount_needed - 1e-12:
+                return inputs, total
+    return inputs, total
 
 
 @jwtauthwallet
@@ -276,9 +407,8 @@ class NodeAnnounceHandler(BaseHandler):
                 )
 
             # Create transaction with node announcement in relationship field
-            node_announcement_str = NodeAnnouncement.from_dict(
-                node_announcement
-            ).to_string()
+            node_announcement_obj = NodeAnnouncement.from_dict(node_announcement)
+            node_announcement_str = node_announcement_obj.to_string()
             relationship_hash = (
                 hashlib.sha256(node_announcement_str.encode()).digest().hex()
             )
@@ -286,7 +416,6 @@ class NodeAnnounceHandler(BaseHandler):
             v8_batch = None
             if is_v8:
                 from yadacoin.core import pqcrypto as _pqc
-                from yadacoin.core.pqkeychain import pq_kel_key
                 from yadacoin.core.pqv8 import build_pq_multi_rotation_txn
                 from yadacoin.core.transactionutils import TU
 
@@ -331,7 +460,7 @@ class NodeAnnounceHandler(BaseHandler):
                         rotation_index=int(latest.counter or 0) + 1,
                     )
                     txn = built["successor"]
-                    txn.relationship = node_announcement_str
+                    txn.relationship = node_announcement_obj
                     txn.relationship_hash = relationship_hash
                     txn.outputs = [
                         Output(
@@ -396,28 +525,71 @@ class NodeAnnounceHandler(BaseHandler):
                     ]
                     v8_batch = package
                 else:
-                    tip_counter = int(latest.counter)
-                    seed = kel_manager._pq_seed
-                    second_factor = kel_manager._second_factor
-                    start_index = tip_counter - 1
-                    if pq_kel_key(seed, second_factor, start_index)[2] != (
-                        latest.prerotated_key_hash
-                    ):
+                    seed = getattr(kel_manager, "_pq_seed", None)
+                    second_factor = getattr(kel_manager, "_second_factor", None)
+                    try:
+                        tip, start_index, signer = _resolve_v8_pq_tip(
+                            latest, seed, second_factor
+                        )
+                    except (TypeError, ValueError) as e:
                         self.set_status(500)
                         return self.render_as_json(
                             {
                                 "status": "error",
-                                "message": "PQ KEL tip does not match local seed.",
+                                "message": str(e)
+                                or "PQ KEL tip does not match local seed.",
+                            }
+                        )
+                    collateral = float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT)
+                    fee = 0.0
+                    payment_total = collateral + fee
+                    try:
+                        inputs = []
+                        input_total = 0.0
+                        if payment_total > 0:
+                            inputs, input_total = await _select_direct_funded_inputs(
+                                self.config.mongo.async_db.blocks,
+                                self.config.mongo.async_db.miner_transactions,
+                                {signer[2]},
+                                payment_total,
+                            )
+                            if input_total + 1e-12 < payment_total:
+                                addresses = await _v8_funding_addresses(
+                                    tip, latest, signer[2]
+                                )
+                                inputs, input_total = (
+                                    await _select_direct_funded_inputs(
+                                        self.config.mongo.async_db.blocks,
+                                        self.config.mongo.async_db.miner_transactions,
+                                        addresses,
+                                        payment_total,
+                                    )
+                                )
+                            if input_total + 1e-12 < payment_total:
+                                raise Exception("not enough money")
+                    except Exception as e:
+                        self.app_log.error(f"Error gathering inputs: {e}")
+                        self.set_status(400)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": f"Insufficient funds: {str(e)}",
                             }
                         )
                     txn = await build_pq_multi_rotation_txn(
-                        tip=latest,
+                        tip=tip,
                         seed_material=seed,
                         second_factor=second_factor,
-                        outputs=[],
-                        inputs=[],
+                        outputs=[
+                            {
+                                "to": node_announcement["collateral_address"],
+                                "value": collateral,
+                            }
+                        ],
+                        inputs=inputs,
                         rotations=2,
-                        relationship=node_announcement_str,
+                        fee=fee,
+                        relationship=node_announcement_obj,
                         txn_time=int(datetime.now(timezone.utc).timestamp()),
                         start_index=start_index,
                     )
@@ -426,7 +598,7 @@ class NodeAnnounceHandler(BaseHandler):
                 txn = Transaction(
                     txn_time=int(datetime.now(timezone.utc).timestamp()),
                     public_key=peer.identity.public_key,
-                    relationship=node_announcement_str,
+                    relationship=node_announcement_obj,
                     relationship_hash=relationship_hash,
                     outputs=[
                         Output(
