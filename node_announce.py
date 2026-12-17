@@ -471,36 +471,22 @@ class NodeAnnounceHandler(BaseHandler):
                     try:
                         collateral = float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT)
                         if collateral > 0 and not txn.inputs:
-                            from yadacoin.core.transaction import Input
-
-                            cursor = self.config.mongo.async_db.blocks.find(
-                                {
-                                    "transactions.outputs": {
-                                        "$elemMatch": {
-                                            "to": txn.public_key_hash,
-                                            "value": {"$gte": collateral},
-                                        }
-                                    }
-                                },
-                                {"transactions": 1},
-                                sort=[("index", -1)],
+                            inputs, input_total = await _select_direct_funded_inputs(
+                                self.config.mongo.async_db.blocks,
+                                self.config.mongo.async_db.miner_transactions,
+                                {txn.public_key_hash},
+                                collateral,
                             )
-                            async for doc in cursor:
-                                for raw in doc.get("transactions") or []:
-                                    if not isinstance(raw, dict):
-                                        continue
-                                    if any(
-                                        out.get("to") == txn.public_key_hash
-                                        and float(out.get("value") or 0) >= collateral
-                                        for out in raw.get("outputs", [])
-                                    ):
-                                        txn.inputs.append(
-                                            Input(signature=raw.get("id"))
-                                        )
-                                        break
-                                if txn.inputs:
-                                    break
-                        if not txn.inputs:
+                            txn.inputs = inputs
+                            change = input_total - collateral
+                            if change > 1e-12:
+                                txn.outputs.append(
+                                    Output(
+                                        to=txn.prerotated_key_hash,
+                                        value=change,
+                                    )
+                                )
+                        if not txn.inputs and collateral > 0:
                             await txn.do_money()
                     except Exception as e:
                         self.app_log.error(f"Error gathering inputs: {e}")
