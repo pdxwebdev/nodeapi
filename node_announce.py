@@ -333,6 +333,55 @@ class NodeAnnounceHandler(BaseHandler):
                     txn = built["successor"]
                     txn.relationship = node_announcement_str
                     txn.relationship_hash = relationship_hash
+                    txn.outputs = [
+                        Output(
+                            to=node_announcement["collateral_address"],
+                            value=float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT),
+                        )
+                    ]
+                    try:
+                        collateral = float(CHAIN.DYNAMIC_NODES_COLLATERAL_AMOUNT)
+                        if collateral > 0 and not txn.inputs:
+                            from yadacoin.core.transaction import Input
+
+                            cursor = self.config.mongo.async_db.blocks.find(
+                                {
+                                    "transactions.outputs": {
+                                        "$elemMatch": {
+                                            "to": txn.public_key_hash,
+                                            "value": {"$gte": collateral},
+                                        }
+                                    }
+                                },
+                                {"transactions": 1},
+                                sort=[("index", -1)],
+                            )
+                            async for doc in cursor:
+                                for raw in doc.get("transactions") or []:
+                                    if not isinstance(raw, dict):
+                                        continue
+                                    if any(
+                                        out.get("to") == txn.public_key_hash
+                                        and float(out.get("value") or 0) >= collateral
+                                        for out in raw.get("outputs", [])
+                                    ):
+                                        txn.inputs.append(
+                                            Input(signature=raw.get("id"))
+                                        )
+                                        break
+                                if txn.inputs:
+                                    break
+                        if not txn.inputs:
+                            await txn.do_money()
+                    except Exception as e:
+                        self.app_log.error(f"Error gathering inputs: {e}")
+                        self.set_status(400)
+                        return self.render_as_json(
+                            {
+                                "status": "error",
+                                "message": f"Insufficient funds: {str(e)}",
+                            }
+                        )
                     txn.hash = await txn.generate_hash()
                     txn.transaction_signature = _pqc.mldsa_sign(
                         txn.hash.encode("utf-8"), built["pq_keys"][0][0]
